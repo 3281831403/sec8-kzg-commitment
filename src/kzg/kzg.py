@@ -19,7 +19,7 @@ _GX = 2232268
 _GY = 2074866
 _G = (_GX, _GY)
 _X_HEX = 2 * ((_P.bit_length() + 7) // 8)
-_POINT_TEXT = re.compile(r"^kzg1 (02|03)([0-9a-f]{1,%d})\Z" % _X_HEX)
+_POINT_TEXT = re.compile(r"^kzg1 (02|03)([0-9a-f]{%d})\Z" % _X_HEX)
 _MAX_DEGREE = 8
 
 # --- field arithmetic -------------------------------------------------------
@@ -106,6 +106,16 @@ def _g1_mul(scalar, point):
         addend = _g1_double(addend)
         scalar >>= 1
     return result
+
+
+def _g1_neg(point):
+    if point is None:
+        return None
+    return (point[0], (-point[1]) % _P)
+
+
+def _g1_sub(left, right):
+    return _g1_add(left, _g1_neg(right))
 
 
 def _to_f2(point):
@@ -208,6 +218,9 @@ def _miller(point, target):
 
 
 def _pairing(left, right):
+    # Pairing with the identity point is the identity of the target group.
+    if left is None or right is None:
+        return (1, 0)
     value = _miller(left, _distort(right))
     return _f2_pow(value, (_P * _P - 1) // _R)
 
@@ -275,18 +288,23 @@ def commit(srs, coeffs):
     _check_srs(srs)
     values = _check_coeffs(coeffs, srs["degree"] + 1)
     result = None
-    for coefficient, power in zip(reversed(values), srs["powers"]):
+    # Coefficients are stored low degree first (c0, c1, ...); SRS powers
+    # are P_i = secret^i * G in the same order, so commit = sum c_i * P_i.
+    for coefficient, power in zip(values, srs["powers"]):
         if coefficient:
             result = _g1_add(result, _g1_mul(coefficient, power))
     return result
 
 
 def _quotient(coeffs, point):
+    # Synthetic division of p(x) by (x - point).  coeffs are low degree
+    # first; the recurrence walks from the leading coefficient down:
+    #   q_{k-1} = c_k + point * q_k,  with q_degree = 0.
     degree = len(coeffs) - 1
     quotient = [0] * degree
     carry = 0
     for index in range(degree, 0, -1):
-        carry = (coeffs[index] - point * carry) % _R
+        carry = (coeffs[index] + point * carry) % _R
         quotient[index - 1] = carry
     return quotient
 
@@ -297,7 +315,7 @@ def open(srs, coeffs, point):
     values = _check_coeffs(coeffs, srs["degree"] + 1)
     if type(point) is not int or not (0 <= point < _R):
         raise ValueError("invalid point")
-    value = _evaluate(values, (point + 1) % _R)
+    value = _evaluate(values, point)
     quotient = _quotient(values, point)
     proof = None
     for index, coefficient in enumerate(quotient):
@@ -315,12 +333,22 @@ def _check_point(value, label):
 
 
 def verify(srs, commitment, openings):
-    """Verify one or more openings of the same commitment."""
+    """Verify one or more openings of the same commitment.
+
+    For every opening the KZG identity is checked as a full pairing
+    equality:
+
+        e(C - v*G, G) == e(pi, powers[1] - z*G)
+
+    where C is the commitment, v = p(z), pi commits to the quotient
+    q(x) = (p(x) - v)/(x - z), and powers[1] = secret * G.  Each opening
+    is compared independently; any single mismatch makes the batch False.
+    """
     _check_srs(srs)
     if commitment is None:
         raise ValueError("invalid commitment")
     _check_point(commitment, "invalid commitment")
-    if not isinstance(openings, (list, tuple)) or not (1 <= len(openings) <= _MAX_DEGREE):
+    if not isinstance(openings, (list, tuple)) or len(openings) == 0:
         raise ValueError("invalid openings")
     generator = _G
     for opening in openings:
@@ -333,11 +361,13 @@ def verify(srs, commitment, openings):
             raise ValueError("invalid openings")
         if type(value) is not int or not (0 <= value < _R):
             raise ValueError("invalid openings")
-        if proof is None or not _on_curve(proof):
-            raise ValueError("invalid openings")
-        left = _g1_add(commitment, _g1_mul(value, generator))
-        right = _g1_add(srs["powers"][1], _g1_mul(point, generator))
-        if _pairing(left, generator) != _pairing(proof, generator):
+        _check_point(proof, "invalid openings")
+        # Left side: C - v*G.  The minus sign is essential.
+        left = _g1_sub(commitment, _g1_mul(value, generator))
+        # Right side first argument is the proof pi; second argument is the
+        # shifted SRS point P_1 - z*G (never the bare generator).
+        shifted = _g1_sub(srs["powers"][1], _g1_mul(point, generator))
+        if _pairing(left, generator) != _pairing(proof, shifted):
             return False
     return True
 
@@ -367,9 +397,18 @@ def add_opening(state, point):
         raise ValueError("bad phase")
     if type(point) is not int or not (0 <= point < _R):
         raise ValueError("invalid point")
-    opening = open(state["srs"], state["coeffs"], point)
+    openings = state.get("openings")
+    if not isinstance(openings, list):
+        raise ValueError("bad phase")
+    if any(item.get("point") == point for item in openings):
+        raise ValueError("duplicate point")
+    srs = state.get("srs")
+    coeffs = state.get("coeffs")
+    if srs is None or coeffs is None:
+        raise ValueError("bad session")
+    opening = open(srs, coeffs, point)
     advanced = dict(state)
-    advanced["openings"] = state["openings"] + [opening]
+    advanced["openings"] = openings + [opening]
     return advanced
 
 
@@ -377,10 +416,16 @@ def seal_batch(state):
     """Stage 3: freeze the batch and prefer a deterministic digest."""
     if not isinstance(state, dict) or state.get("phase") != "opened":
         raise ValueError("bad phase")
+    openings = state.get("openings")
+    if not isinstance(openings, list) or not openings:
+        raise ValueError("empty batch")
+    commitment = state.get("commitment")
+    if commitment is None:
+        raise ValueError("bad session")
     sealed = dict(state)
     sealed["phase"] = "sealed"
     sealed["digest"] = hashlib.sha256(
-        b"kzg-batch|" + str(state["commitment"]).encode() + b"|" + str(len(state["openings"])).encode()
+        b"kzg-batch|" + str(commitment).encode() + b"|" + str(len(openings)).encode()
     ).hexdigest()
     return sealed
 
@@ -393,7 +438,8 @@ def encode_proof(point):
         raise ValueError("invalid point")
     x, y = point
     prefix = "02" if y % 2 == 0 else "03"
-    return "kzg1 %s%x" % (prefix, x)
+    # Fixed-width lowercase hex x field, left-padded with zeroes.
+    return "kzg1 %s%0*x" % (prefix, _X_HEX, x)
 
 
 def decode_proof(text):
